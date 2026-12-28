@@ -13,6 +13,7 @@ from config import (
     AGENT_NAME,
     BUSINESS_NAME,
     GEMINI_MODEL,
+    TELEGRAM_BOT_TOKEN,
     HOST,
     PORT,
     KB_PATH,
@@ -29,6 +30,8 @@ from database import (
     get_chat_history,
     get_dashboard_data,
     reset_session,
+    is_channel_identity_authorized,
+    activate_channel_with_invite,
 )
 from agent import nabih_agent
 from channels.telegram_bot import telegram_channel
@@ -340,6 +343,94 @@ async def whatsapp_receive(request: Request, background_tasks: BackgroundTasks):
 
     background_tasks.add_task(process_whatsapp_webhook, payload)
     return {"status": "received"}
+
+
+# ========================
+# Telegram Webhook (يعمل 24/7 على PythonAnywhere WSGI)
+# ========================
+async def _tg_send(chat_id: int | str, text: str) -> None:
+    if not TELEGRAM_BOT_TOKEN or not text:
+        return
+    import httpx
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        await client.post(url, json={"chat_id": chat_id, "text": text[:4000]})
+
+
+@app.post("/webhook/telegram")
+async def telegram_webhook(request: Request):
+    if not TELEGRAM_BOT_TOKEN:
+        return {"ok": False, "error": "TELEGRAM_BOT_TOKEN not configured"}
+    try:
+        update = await request.json()
+    except Exception:
+        return {"ok": True}
+
+    msg = update.get("message") or update.get("edited_message")
+    if not msg:
+        return {"ok": True}
+
+    chat = msg.get("chat") or {}
+    chat_id = str(chat.get("id", "")).strip()
+    text = str(msg.get("text", "")).strip()
+    if not chat_id or not text:
+        return {"ok": True}
+
+    import re
+    inv_re = re.compile(r"NABIH-[A-Z0-9]{4}-[A-Z0-9]{4}", re.IGNORECASE)
+
+    if text.startswith("/start"):
+        parts = text.split(maxsplit=1)
+        if len(parts) > 1 and inv_re.fullmatch(parts[1].strip()):
+            res = activate_channel_with_invite("telegram", chat_id, parts[1].strip())
+            if res["ok"]:
+                await _tg_send(chat_id, f"🎉 تم تفعيل حسابك بنجاح! أهلاً بك في نبيه (NABIH).\nاكتب رسالتك الآن!")
+            else:
+                await _tg_send(chat_id, f"⚠️ {res['error']}")
+            return {"ok": True}
+        if is_channel_identity_authorized("telegram", chat_id):
+            await _tg_send(chat_id, "أهلاً بك! أنا نبيه (NABIH) وحسابك مفعّل وجاهز. اكتب سؤالك أو طلبك مباشرة! (واكتب /reset لجلسة جديدة)")
+        else:
+            await _tg_send(chat_id, "🔒 أهلاً بك! نبيه (NABIH) يعمل بالدعوة فقط.\nأرسل كود الدعوة الخاص بك (مثال: NABIH-XXXX-XXXX) أو /invite NABIH-XXXX-XXXX لتفعيل حسابك.")
+        return {"ok": True}
+
+    if text.startswith("/reset"):
+        if is_channel_identity_authorized("telegram", chat_id):
+            reset_session("telegram", chat_id)
+            await _tg_send(chat_id, "تم بدء محادثة جديدة! إزاي أقدر أساعدك؟ ✨")
+        else:
+            await _tg_send(chat_id, "🔒 حسابك غير مفعّل بعد. أرسل كود الدعوة أولاً.")
+        return {"ok": True}
+
+    if text.startswith("/invite"):
+        parts = text.split(maxsplit=1)
+        if len(parts) < 2:
+            await _tg_send(chat_id, "اكتب الكود بعد الأمر، مثال:\n/invite NABIH-XXXX-XXXX")
+            return {"ok": True}
+        res = activate_channel_with_invite("telegram", chat_id, parts[1].strip())
+        if res["ok"]:
+            await _tg_send(chat_id, "🎉 تم تفعيل حسابك بنجاح! أهلاً بك في نبيه (NABIH).")
+        else:
+            await _tg_send(chat_id, f"⚠️ {res['error']}")
+        return {"ok": True}
+
+    if not is_channel_identity_authorized("telegram", chat_id):
+        m = inv_re.search(text)
+        if m:
+            res = activate_channel_with_invite("telegram", chat_id, m.group(0))
+            if res["ok"]:
+                await _tg_send(chat_id, "🎉 تم تفعيل حسابك بنجاح! أهلاً بك في نبيه (NABIH). اكتب رسالتك الآن!")
+            else:
+                await _tg_send(chat_id, f"⚠️ {res['error']}")
+            return {"ok": True}
+        await _tg_send(chat_id, "🔒 عذراً، نبيه (NABIH) يعمل بالدعوة فقط.\nأرسل كود الدعوة الخاص بك (مثال: NABIH-XXXX-XXXX) لتفعيل حسابك.")
+        return {"ok": True}
+
+    result = await nabih_agent.chat(channel="telegram", user_id=chat_id, user_message=text)
+    reply = result.get("reply", "")
+    if reply:
+        await _tg_send(chat_id, reply)
+    return {"ok": True}
 
 
 if STATIC_DIR.exists():
